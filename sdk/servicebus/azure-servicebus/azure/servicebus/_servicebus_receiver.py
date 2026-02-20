@@ -15,6 +15,7 @@ from typing import Any, List, Optional, Dict, Iterator, Union, TYPE_CHECKING, ca
 from .exceptions import MessageLockLostError
 from ._base_handler import BaseHandler
 from ._common.message import ServiceBusReceivedMessage
+from ._transaction import ServiceBusTransactionContext
 from ._common.utils import create_authentication
 from ._common.tracing import (
     get_receive_links,
@@ -30,6 +31,8 @@ from ._common.constants import (
     REQUEST_RESPONSE_UPDATE_DISPOSTION_OPERATION,
     REQUEST_RESPONSE_RENEWLOCK_OPERATION,
     REQUEST_RESPONSE_PEEK_OPERATION,
+    REQUEST_RESPONSE_BEGIN_TRANSACTION_OPERATION,
+    REQUEST_RESPONSE_END_TRANSACTION_OPERATION,
     ServiceBusReceiveMode,
     MGMT_REQUEST_DISPOSITION_STATUS,
     MGMT_REQUEST_LOCK_TOKENS,
@@ -37,6 +40,8 @@ from ._common.constants import (
     MGMT_REQUEST_RECEIVER_SETTLE_MODE,
     MGMT_REQUEST_FROM_SEQUENCE_NUMBER,
     MGMT_REQUEST_MAX_MESSAGE_COUNT,
+    MGMT_REQUEST_TRANSACTION_ID,
+    MGMT_RESPONSE_TRANSACTION_ID,
     MESSAGE_COMPLETE,
     MESSAGE_ABANDON,
     MESSAGE_DEFER,
@@ -431,6 +436,7 @@ class ServiceBusReceiver(BaseHandler, ReceiverMixin): # pylint: disable=too-many
         settle_operation,
         dead_letter_reason=None,
         dead_letter_error_description=None,
+        transaction_context: Optional[ServiceBusTransactionContext] = None,
     ):
         # pylint: disable=protected-access
         self._check_live()
@@ -458,6 +464,7 @@ class ServiceBusReceiver(BaseHandler, ReceiverMixin): # pylint: disable=too-many
                 settle_operation=settle_operation,
                 dead_letter_reason=dead_letter_reason,
                 dead_letter_error_description=dead_letter_error_description,
+                transaction_context=transaction_context,
             )
             message._settled = True
 
@@ -467,6 +474,7 @@ class ServiceBusReceiver(BaseHandler, ReceiverMixin): # pylint: disable=too-many
         settle_operation: str,
         dead_letter_reason: Optional[str] = None,
         dead_letter_error_description: Optional[str] = None,
+        transaction_context: Optional[ServiceBusTransactionContext] = None,
     ) -> None:
         # pylint: disable=protected-access
         try:
@@ -793,7 +801,51 @@ class ServiceBusReceiver(BaseHandler, ReceiverMixin): # pylint: disable=too-many
         with receive_trace_context_manager(self, span_name=SPAN_NAME_PEEK, links=links, start_time=start_time):
             return messages
 
-    def complete_message(self, message: ServiceBusReceivedMessage) -> None:
+    def start_transaction(self) -> ServiceBusTransactionContext:
+        """Start a transaction on the Service Bus receiver.
+        
+        A transaction groups multiple operations (received messages, settled messages)
+        into an atomic unit where all operations either succeed or all are rolled back.
+        
+        :return: A ServiceBusTransactionContext that can be used with settlement operations
+         to group them into a transaction.
+        :rtype: ~azure.servicebus.ServiceBusTransactionContext
+        :raises: ~azure.servicebus.exceptions.ServiceBusError if the transaction could not be started.
+        
+        .. admonition:: Example:
+
+            .. literalinclude:: ../samples/sync_samples/sample_code_servicebus.py
+                :start-after: [START start_transaction_receiver]
+                :end-before: [END start_transaction_receiver]
+                :language: python
+                :dedent: 4
+                :caption: Start a transaction
+        """
+        self._check_live()
+        
+        # Create the transaction context
+        transaction = ServiceBusTransactionContext(self._amqp_transport)
+        
+        # Begin the transaction with the broker
+        request_body = {}
+        transaction_id = self._mgmt_request_response_with_retry(
+            REQUEST_RESPONSE_BEGIN_TRANSACTION_OPERATION,
+            request_body,
+            mgmt_handlers.begin_transaction_op,
+            timeout=None,
+        )
+        
+        if transaction_id:
+            transaction._set_transaction_id(transaction_id)  # pylint: disable=protected-access
+        
+        return transaction
+
+    def complete_message(
+        self,
+        message: ServiceBusReceivedMessage,
+        *,
+        transaction_context: Optional[ServiceBusTransactionContext] = None,
+    ) -> None:
         """Complete the message.
 
         This removes the message from the queue.
@@ -815,9 +867,14 @@ class ServiceBusReceiver(BaseHandler, ReceiverMixin): # pylint: disable=too-many
                 :caption: Complete a received message.
 
         """
-        self._settle_message_with_retry(message, MESSAGE_COMPLETE)
+        self._settle_message_with_retry(message, MESSAGE_COMPLETE, transaction_context=transaction_context)
 
-    def abandon_message(self, message: ServiceBusReceivedMessage) -> None:
+    def abandon_message(
+        self,
+        message: ServiceBusReceivedMessage,
+        *,
+        transaction_context: Optional[ServiceBusTransactionContext] = None,
+    ) -> None:
         """Abandon the message.
 
         This message will be returned to the queue and made available to be received again.
@@ -839,9 +896,14 @@ class ServiceBusReceiver(BaseHandler, ReceiverMixin): # pylint: disable=too-many
                 :caption: Abandon a received message.
 
         """
-        self._settle_message_with_retry(message, MESSAGE_ABANDON)
+        self._settle_message_with_retry(message, MESSAGE_ABANDON, transaction_context=transaction_context)
 
-    def defer_message(self, message: ServiceBusReceivedMessage) -> None:
+    def defer_message(
+        self,
+        message: ServiceBusReceivedMessage,
+        *,
+        transaction_context: Optional[ServiceBusTransactionContext] = None,
+    ) -> None:
         """Defers the message.
 
         This message will remain in the queue but must be requested
@@ -864,13 +926,15 @@ class ServiceBusReceiver(BaseHandler, ReceiverMixin): # pylint: disable=too-many
                 :caption: Defer a received message.
 
         """
-        self._settle_message_with_retry(message, MESSAGE_DEFER)
+        self._settle_message_with_retry(message, MESSAGE_DEFER, transaction_context=transaction_context)
 
     def dead_letter_message(
         self,
         message: ServiceBusReceivedMessage,
         reason: Optional[str] = None,
         error_description: Optional[str] = None,
+        *,
+        transaction_context: Optional[ServiceBusTransactionContext] = None,
     ) -> None:
         """Move the message to the Dead Letter queue.
 
@@ -902,6 +966,7 @@ class ServiceBusReceiver(BaseHandler, ReceiverMixin): # pylint: disable=too-many
             MESSAGE_DEAD_LETTER,
             dead_letter_reason=reason,
             dead_letter_error_description=error_description,
+            transaction_context=transaction_context,
         )
 
     def renew_message_lock(

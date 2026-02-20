@@ -15,6 +15,7 @@ from ._common.message import (
     ServiceBusMessage,
     ServiceBusMessageBatch,
 )
+from ._transaction import ServiceBusTransactionContext
 from .amqp import AmqpAnnotatedMessage
 from ._common.utils import create_authentication, transform_outbound_messages
 from ._common.tracing import (
@@ -29,12 +30,16 @@ from ._common.tracing import (
 from ._common.constants import (
     REQUEST_RESPONSE_CANCEL_SCHEDULED_MESSAGE_OPERATION,
     REQUEST_RESPONSE_SCHEDULE_MESSAGE_OPERATION,
+    REQUEST_RESPONSE_BEGIN_TRANSACTION_OPERATION,
+    REQUEST_RESPONSE_END_TRANSACTION_OPERATION,
     MGMT_REQUEST_SEQUENCE_NUMBERS,
     MGMT_REQUEST_SESSION_ID,
     MGMT_REQUEST_MESSAGE,
     MGMT_REQUEST_MESSAGES,
     MGMT_REQUEST_MESSAGE_ID,
     MGMT_REQUEST_PARTITION_KEY,
+    MGMT_REQUEST_TRANSACTION_ID,
+    MGMT_RESPONSE_TRANSACTION_ID,
     MAX_MESSAGE_LENGTH_BYTES,
     MAX_BATCH_SIZE_STANDARD,
     MAX_BATCH_SIZE_PREMIUM,
@@ -280,8 +285,21 @@ class ServiceBusSender(BaseHandler, SenderMixin):
         message: Union[ServiceBusMessage, ServiceBusMessageBatch],
         timeout: Optional[float] = None,
         last_exception: Optional[Exception] = None,
+        transaction_context: Optional[ServiceBusTransactionContext] = None,
     ) -> None:
-        self._amqp_transport.send_messages(self, message, _LOGGER, timeout=timeout, last_exception=last_exception)
+        # Pass transaction_context to the transport layer if present
+        # The transport will use the transaction ID for message linking
+        if transaction_context and transaction_context.transaction_id:
+            self._amqp_transport.send_messages(
+                self,
+                message,
+                _LOGGER,
+                timeout=timeout,
+                last_exception=last_exception,
+                transaction_id=transaction_context.transaction_id,
+            )
+        else:
+            self._amqp_transport.send_messages(self, message, _LOGGER, timeout=timeout, last_exception=last_exception)
 
     def schedule_messages(
         self,
@@ -388,8 +406,52 @@ class ServiceBusSender(BaseHandler, SenderMixin):
             timeout=timeout,
         )
 
+    def start_transaction(self) -> ServiceBusTransactionContext:
+        """Start a transaction on the Service Bus sender.
+        
+        A transaction groups multiple operations (sent messages, settled received messages)
+        into an atomic unit where all operations either succeed or all are rolled back.
+        
+        :return: A ServiceBusTransactionContext that can be used with send_messages and
+         other operations to group them into a transaction.
+        :rtype: ~azure.servicebus.ServiceBusTransactionContext
+        :raises: ~azure.servicebus.exceptions.ServiceBusError if the transaction could not be started.
+        
+        .. admonition:: Example:
+
+            .. literalinclude:: ../samples/sync_samples/sample_code_servicebus.py
+                :start-after: [START start_transaction_sender]
+                :end-before: [END start_transaction_sender]
+                :language: python
+                :dedent: 4
+                :caption: Start a transaction
+        """
+        self._check_live()
+        
+        # Create the transaction context
+        transaction = ServiceBusTransactionContext(self._amqp_transport)
+        
+        # Begin the transaction with the broker
+        request_body = {}
+        transaction_id = self._mgmt_request_response_with_retry(
+            REQUEST_RESPONSE_BEGIN_TRANSACTION_OPERATION,
+            request_body,
+            mgmt_handlers.begin_transaction_op,
+            timeout=None,
+        )
+        
+        if transaction_id:
+            transaction._set_transaction_id(transaction_id)  # pylint: disable=protected-access
+        
+        return transaction
+
     def send_messages(
-        self, message: Union["MessageTypes", ServiceBusMessageBatch], *, timeout: Optional[float] = None, **kwargs: Any
+        self,
+        message: Union["MessageTypes", ServiceBusMessageBatch],
+        *,
+        timeout: Optional[float] = None,
+        transaction_context: Optional[ServiceBusTransactionContext] = None,
+        **kwargs: Any,
     ) -> None:
         """Sends message and blocks until acknowledgement is received or operation times out.
 
@@ -402,6 +464,9 @@ class ServiceBusSender(BaseHandler, SenderMixin):
          ~azure.servicebus.amqp.AmqpAnnotatedMessage]]]
         :keyword Optional[float] timeout: The total operation timeout in seconds including all the retries.
          The value must be greater than 0 if specified. The default value is None, meaning no timeout.
+        :keyword Optional[~azure.servicebus.ServiceBusTransactionContext] transaction_context: The transaction
+         context object to group operations into a transaction. If specified, all messages in this call will be
+         sent as part of the transaction.
         :rtype: None
         :raises:
                 :class: ~azure.servicebus.exceptions.OperationTimeoutError if sending times out.
@@ -479,6 +544,7 @@ class ServiceBusSender(BaseHandler, SenderMixin):
                 timeout=timeout,
                 operation_requires_timeout=True,
                 require_last_exception=True,
+                transaction_context=transaction_context,
             )
 
     def create_message_batch(self, max_size_in_bytes: Optional[int] = None) -> ServiceBusMessageBatch:

@@ -252,3 +252,26 @@ class AutoLockRenewFailed(ServiceBusError):
 
 class AutoLockRenewTimeout(ServiceBusError):
     """The time allocated to renew the message or session lock has elapsed."""
+
+
+class ServiceBusTransactionError(ServiceBusError):
+    """An error occurred during a transaction operation.
+    
+    Transactions allow grouping multiple operations into an atomic unit.
+    This error is raised when a transaction-related operation fails.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        message = kwargs.pop("message", "An error occurred during the transaction operation.")
+        super(ServiceBusTransactionError, self).__init__(message, retryable=False, shutdown_handler=False, **kwargs)
+
+
+class TransactionNotCommitted(ServiceBusError):
+    """The operation cannot be completed because the transaction was not committed.
+    
+    A transaction must be successfully committed before its effects become visible.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        message = kwargs.pop("message", "The transaction was not properly committed.")
+        super(TransactionNotCommitted, self).__init__(message, retryable=False, shutdown_handler=False, **kwargs)

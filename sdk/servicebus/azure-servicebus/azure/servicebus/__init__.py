@@ -11,6 +11,7 @@ from ._servicebus_client import ServiceBusClient
 from ._servicebus_sender import ServiceBusSender
 from ._servicebus_receiver import ServiceBusReceiver
 from ._servicebus_session import ServiceBusSession
+from ._transaction import ServiceBusTransactionContext
 from ._common.message import (
     ServiceBusMessage,
     ServiceBusMessageBatch,
@@ -43,6 +44,7 @@ __all__ = [
     "ServiceBusReceiver",
     "ServiceBusSession",
     "ServiceBusSender",
+    "ServiceBusTransactionContext",
     "TransportType",
     "AutoLockRenewer",
     "parse_connection_string",

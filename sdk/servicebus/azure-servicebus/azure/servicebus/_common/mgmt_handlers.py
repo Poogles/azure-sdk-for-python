@@ -112,3 +112,21 @@ def schedule_op(status_code, message, description, amqp_transport):  # pylint: d
         return message.value[b"sequence-numbers"]
 
     amqp_transport.handle_amqp_mgmt_error(_LOGGER, "Scheduling messages failed.", condition, description, status_code)
+
+
+def begin_transaction_op(status_code, message, description, amqp_transport):  # pylint: disable=inconsistent-return-statements
+    """Handler for begin transaction response - extracts the transaction ID from the server response."""
+    condition = message.application_properties.get(MGMT_RESPONSE_MESSAGE_ERROR_CONDITION)
+    if status_code == 200:
+        return message.value.get(b"transaction-id")
+
+    amqp_transport.handle_amqp_mgmt_error(_LOGGER, "Begin transaction failed.", condition, description, status_code)
+
+
+def end_transaction_op(status_code, message, description, amqp_transport):  # pylint: disable=inconsistent-return-statements
+    """Handler for end transaction (commit/rollback) response."""
+    condition = message.application_properties.get(MGMT_RESPONSE_MESSAGE_ERROR_CONDITION)
+    if status_code == 200:
+        return True
+
+    amqp_transport.handle_amqp_mgmt_error(_LOGGER, "End transaction failed.", condition, description, status_code)
